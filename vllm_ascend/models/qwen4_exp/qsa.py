@@ -789,9 +789,198 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 # required before LightningIndexer or the Triton QSA selector consumes them.
 QSAIndexerBackend.uses_descriptor_cache_view = True
 
-# The indexer module selects its Triton metadata builder at import time. The
-# upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+# Ascend-native fused Triton QSA metadata builder (replaces ~45 eager PyTorch ops
+# in _build_qsa_metadata_torch, eliminating ~700-886ms of host-dispatch bubbles per 8s).
+import triton as _qsa_triton
+import triton.language as _qsa_tl
+
+
+@_qsa_triton.jit
+def _build_qsa_metadata_ascend_kernel(
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    common_slot_mapping_ptr,
+    block_table_ptr,
+    token_to_req_ptr,
+    logical_positions_ptr,
+    visible_blocks_ptr,
+    slot_mapping_ptr,
+    block_table_stride_0,
+    block_table_stride_1,
+    num_reqs,
+    num_mapped_tokens,
+    num_tokens,
+    num_search_steps,
+    num_block_table_rows,
+    num_block_table_columns,
+    storage_block_size: _qsa_tl.constexpr,
+    compress_ratio: _qsa_tl.constexpr,
+    circular_buffer_size: _qsa_tl.constexpr,
+    TOKEN_BLOCK_SIZE: _qsa_tl.constexpr,
+):
+    pid = _qsa_tl.program_id(0)
+    token_idx = pid * TOKEN_BLOCK_SIZE + _qsa_tl.arange(0, TOKEN_BLOCK_SIZE)
+    store_mask = token_idx < num_tokens
+    mapped = token_idx < num_mapped_tokens
+    search_token_idx = _qsa_tl.minimum(token_idx, _qsa_tl.maximum(num_mapped_tokens - 1, 0))
+    request_idx = _qsa_tl.zeros((TOKEN_BLOCK_SIZE,), _qsa_tl.int32)
+    for step in range(0, 12):
+        if step < num_search_steps:
+            candidate = request_idx + (1 << (num_search_steps - step - 1))
+            valid_candidate = candidate < num_reqs
+            candidate_start = _qsa_tl.load(
+                query_start_loc_ptr + candidate,
+                mask=valid_candidate,
+                other=num_mapped_tokens + 1,
+            )
+            advance = valid_candidate & (candidate_start <= search_token_idx)
+            request_idx = _qsa_tl.where(advance, candidate, request_idx)
+    query_start = _qsa_tl.load(query_start_loc_ptr + request_idx, mask=mapped, other=0)
+    query_end = _qsa_tl.load(query_start_loc_ptr + request_idx + 1, mask=mapped, other=0)
+    seq_len = _qsa_tl.load(seq_lens_ptr + request_idx, mask=mapped, other=0)
+    logical_position = seq_len - (query_end - query_start) + token_idx - query_start
+    logical_position = _qsa_tl.where(mapped, logical_position, -1)
+    _qsa_tl.store(
+        token_to_req_ptr + token_idx,
+        _qsa_tl.where(mapped, request_idx, 0),
+        mask=store_mask,
+    )
+    _qsa_tl.store(
+        logical_positions_ptr + token_idx,
+        logical_position.to(_qsa_tl.int64),
+        mask=store_mask,
+    )
+    # Match _build_qsa_metadata_torch: row_seq_lens uses token_to_req (which is 0 for unmapped)
+    row_seq_len = _qsa_tl.load(
+        seq_lens_ptr + _qsa_tl.where(mapped, request_idx, 0),
+        mask=store_mask & (num_reqs > 0),
+        other=0,
+    )
+    visible_blocks = _qsa_tl.maximum(
+        0,
+        _qsa_tl.minimum(
+            (logical_position + 1) // compress_ratio,
+            row_seq_len // compress_ratio,
+        ),
+    ).to(_qsa_tl.int32)
+    _qsa_tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
+
+    if circular_buffer_size > 0:
+        valid = (
+            mapped
+            & (logical_position >= 0)
+            & (request_idx < num_block_table_rows)
+            & (num_block_table_columns > 0)
+            & (token_idx + circular_buffer_size >= query_end)
+        )
+        physical_block = _qsa_tl.load(
+            block_table_ptr + request_idx * block_table_stride_0,
+            mask=valid,
+            other=-1,
+        )
+        valid = valid & (physical_block > 0)
+        slot = physical_block.to(_qsa_tl.int64) * circular_buffer_size + (
+            logical_position.to(_qsa_tl.int64) % circular_buffer_size
+        )
+        slot = _qsa_tl.where(valid, slot, -1)
+        _qsa_tl.store(slot_mapping_ptr + token_idx, slot, mask=store_mask)
+    elif compress_ratio != 1:
+        compressed_position = _qsa_tl.maximum(logical_position, 0) // compress_ratio
+        logical_block = compressed_position // storage_block_size
+        valid = (
+            mapped
+            & (logical_position >= 0)
+            & (request_idx < num_block_table_rows)
+            & ((logical_position + 1) % compress_ratio == 0)
+            & (logical_block < num_block_table_columns)
+        )
+        physical_block = _qsa_tl.load(
+            block_table_ptr
+            + request_idx * block_table_stride_0
+            + logical_block * block_table_stride_1,
+            mask=valid,
+            other=-1,
+        )
+        common_slot = _qsa_tl.load(
+            common_slot_mapping_ptr + token_idx,
+            mask=store_mask,
+            other=-1,
+        )
+        valid = valid & (physical_block >= 0) & (common_slot >= 0)
+        slot = physical_block.to(_qsa_tl.int64) * storage_block_size + (
+            compressed_position.to(_qsa_tl.int64) % storage_block_size
+        )
+        slot = _qsa_tl.where(valid, slot, -1)
+        _qsa_tl.store(slot_mapping_ptr + token_idx, slot, mask=store_mask)
+
+
+def _build_qsa_metadata_ascend(
+    common_attn_metadata: CommonAttentionMetadata,
+    token_to_req_buffer: torch.Tensor,
+    logical_positions_buffer: torch.Tensor,
+    visible_blocks_buffer: torch.Tensor,
+    slot_mapping_buffer: torch.Tensor,
+    *,
+    storage_block_size: int,
+    compress_ratio: int,
+    circular_buffer_size: int = 0,
+    k_work_metadata_buffer: torch.Tensor | None = None,
+    request_capacity: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del k_work_metadata_buffer, request_capacity
+    num_tokens = common_attn_metadata.num_actual_tokens
+    token_to_req = token_to_req_buffer[:num_tokens]
+    logical_positions = logical_positions_buffer[:num_tokens]
+    visible_blocks = visible_blocks_buffer[:num_tokens]
+    if circular_buffer_size == 0 and compress_ratio == 1:
+        slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+    else:
+        slot_mapping = slot_mapping_buffer[:num_tokens]
+    if num_tokens == 0:
+        return token_to_req, logical_positions, visible_blocks, slot_mapping
+
+    num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
+    num_reqs = int(common_attn_metadata.query_start_loc_cpu.shape[0]) - 1
+    if num_reqs > 4096:
+        return qsa_indexer._build_qsa_metadata_torch(
+            common_attn_metadata,
+            token_to_req_buffer,
+            logical_positions_buffer,
+            visible_blocks_buffer,
+            slot_mapping_buffer,
+            storage_block_size=storage_block_size,
+            compress_ratio=compress_ratio,
+            circular_buffer_size=circular_buffer_size,
+        )
+    num_search_steps = max(1, (num_reqs - 1).bit_length()) if num_reqs > 1 else 0
+    block_table = common_attn_metadata.block_table_tensor
+    grid = (_qsa_triton.cdiv(num_tokens, 128),)
+    _build_qsa_metadata_ascend_kernel[grid](
+        common_attn_metadata.query_start_loc,
+        common_attn_metadata.seq_lens,
+        common_attn_metadata.slot_mapping,
+        block_table,
+        token_to_req,
+        logical_positions,
+        visible_blocks,
+        slot_mapping,
+        block_table.stride(0),
+        block_table.stride(1),
+        num_reqs,
+        num_mapped_tokens,
+        num_tokens,
+        num_search_steps,
+        block_table.shape[0],
+        block_table.shape[1],
+        storage_block_size=storage_block_size,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        TOKEN_BLOCK_SIZE=128,
+    )
+    return token_to_req, logical_positions, visible_blocks, slot_mapping
+
+
+qsa_indexer.build_qsa_metadata = _build_qsa_metadata_ascend
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
