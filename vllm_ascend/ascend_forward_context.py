@@ -362,6 +362,12 @@ def _select_fused_or_capacity_moe_comm_method(
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
         return MoECommType.MC2
 
+    # [waiwai patch] For small EP (EP<=2) prefill exceeding MC2 capacity, use
+    # ALLGATHER instead of ALLTOALL to avoid dynamic token-count sync & 4x traffic.
+    import os as _ww_os
+    if _ww_os.environ.get("VLLM_ASCEND_EP2_PREFILL_ALLGATHER", "0") == "1" and get_ep_group().world_size <= 2:
+        return MoECommType.ALLGATHER
+
     return MoECommType.ALLTOALL
 
 
