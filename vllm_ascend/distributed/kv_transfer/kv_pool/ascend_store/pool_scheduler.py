@@ -1,3 +1,4 @@
+import os
 import math
 from abc import ABC, abstractmethod
 from typing import Any
@@ -132,10 +133,15 @@ class BaseKVPoolScheduler(ABC):
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
         # Layerwise and HiSparse external transfers use complete pages.
         self.enable_partial_hash_hits = (
-            not use_layerwise
+            os.environ.get("VLLM_ASCEND_L2_DISABLE_PARTIAL_HITS", "0") != "1"
+            and not use_layerwise
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
+        self._l2_admission_min_hits = int(os.environ.get("VLLM_ASCEND_L2_ADMISSION_MIN_HITS", "0"))
+        self._l2_block_freq: dict = {}
+        self._l2_counted_reqs: dict[str, int] = {}
+        self._l2_req_l1_cached: dict[str, int] = {}
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
@@ -284,7 +290,7 @@ class BaseKVPoolScheduler(ABC):
         num_external_hit_tokens = lookup_result.hit_length
 
         store_skip_tokens = num_external_hit_tokens
-        if self.use_eagle and not self.enable_partial_hash_hits:
+        if self.use_eagle_block_drop and not self.enable_partial_hash_hits:
             # Keep the draft model's recomputation zone intact: the
             # generation-point hidden states must be freshly computed, and the
             # local prefix-cache path already drops its trailing block
@@ -446,6 +452,43 @@ class BaseKVPoolScheduler(ABC):
         prompt_token_ids: list[int],
         skip_save: bool | None,
     ):
+        if self._l2_admission_min_hits > 1 and not skip_save and block_hashes:
+            req_id = request_tracker.req_id
+            prev_counted = self._l2_counted_reqs.get(req_id, 0)
+            cur_total = len(block_hashes)
+            if cur_total > prev_counted:
+                freq = self._l2_block_freq
+                if len(freq) > 200000:
+                    keep = sorted(freq.items(), key=lambda kv: kv[1], reverse=True)[:100000]
+                    freq.clear()
+                    freq.update(keep)
+                for h in block_hashes[prev_counted:cur_total]:
+                    freq[h] = freq.get(h, 0) + 1
+                self._l2_counted_reqs[req_id] = cur_total
+            # Only inspect blocks NOT already in Mooncake L2; if L1 hit > 0, check if L1 prefix is already saved in L2
+            l2_skip = load_spec.kvpool_store_skip_tokens if load_spec is not None else 0
+            l1_cached = self._l2_req_l1_cached.get(req_id, 0)
+            # If L2 already has the prefix (l2_skip > 0) OR we already saved past l1_cached, only check newly computed suffix blocks!
+            # If L1 has a prefix that was NOT yet saved to L2 (e.g. 2nd hit admitting it), check [num_saved..token_len]
+            # Wait: once a block has been written to L2 (tracked in _l2_saved_hashes), skip re-counting it as admitting the suffix!
+            if not hasattr(self, "_l2_saved_hashes"):
+                self._l2_saved_hashes: set = set()
+            hbs = self.hash_block_size or self.cache_transfer_granularity
+            start_blk = max(request_tracker.num_saved_tokens, l2_skip) // hbs
+            end_blk = min(request_tracker.token_len // hbs, cur_total)
+            if end_blk > start_blk:
+                freq = self._l2_block_freq
+                saved = self._l2_saved_hashes
+                admitted_new = [
+                    h for h in block_hashes[start_blk:end_blk]
+                    if h not in saved and freq.get(h, 0) >= self._l2_admission_min_hits
+                ]
+                if not admitted_new:
+                    skip_save = True
+                else:
+                    if len(saved) > 200000:
+                        saved.clear()
+                    saved.update(admitted_new)
         last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids)
         return ReqMeta.from_request_tracker(
             request_tracker,
@@ -498,6 +541,7 @@ class BaseKVPoolScheduler(ABC):
             block_sizes=self.grouped_block_size,
         )
         self._request_trackers[request.req_id] = request_tracker
+        self._l2_req_l1_cached[request.req_id] = request.num_computed_tokens
         return self._build_req_meta(
             request_tracker,
             request_real.block_hashes,
@@ -665,6 +709,8 @@ class BaseKVPoolScheduler(ABC):
                 # destination pages. A spec still present here was never sent.
                 cancelled_load_req_ids.add(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
+            self._l2_counted_reqs.pop(finished_req_id, None)
+            self._l2_req_l1_cached.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._preempted_req_ids.discard(finished_req_id)
 
