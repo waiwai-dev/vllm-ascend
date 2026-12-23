@@ -972,6 +972,13 @@ class BaseKVPoolWorker(ABC):
         self._previous_save_batch = None
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        if (
+            not finished_req_ids
+            and not meta.preempted_req_ids
+            and not getattr(meta, "loading_req_ids", None)
+            and not self._retired_store_req_ids
+        ):
+            return set(), set()
         if self.kv_send_thread is not None:
             send_thread = self.kv_send_thread
             for req_id in meta.preempted_req_ids:
@@ -1729,6 +1736,8 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
 
     def wait_for_save(self, connector_metadata: AscendConnectorMetadata) -> None:
+        if not connector_metadata.requests:
+            return
         assert self.kv_send_thread is not None
         send_thread = self.kv_send_thread
         if not isinstance(send_thread, KVCacheStoreSendingThread):

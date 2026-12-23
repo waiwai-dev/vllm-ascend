@@ -362,6 +362,21 @@ class KVTransferThread(threading.Thread):
 
     def run(self):
         """Run the thread to handle KV cache transfer requests."""
+        import os as _os
+        io_cpus = _os.environ.get("VLLM_ASCEND_L2_IO_CPUS", "").strip()
+        if io_cpus:
+            try:
+                cpus = set()
+                for part in io_cpus.split(","):
+                    if "-" in part:
+                        a, b = part.split("-", 1)
+                        cpus.update(range(int(a), int(b) + 1))
+                    elif part:
+                        cpus.add(int(part))
+                if cpus:
+                    _os.sched_setaffinity(0, cpus)
+            except Exception:
+                pass
         if not self._initialize_for_transfer():
             return
         while True:
