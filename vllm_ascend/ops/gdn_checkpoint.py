@@ -15,7 +15,8 @@ def _supports_checkpoint_boundary_policy(config) -> bool:
     # Ascend's connector-specific split rules and legacy EAGLE block-drop
     # overrides can disagree with the upstream worker checkpoint planner.
     # Never advertise a cache page whose token boundary we cannot reproduce.
-    if config.kv_transfer_config is not None:
+    import os as _os
+    if config.kv_transfer_config is not None and _os.environ.get("VLLM_ASCEND_GDN_CKPT_ALLOW_KV_TRANSFER", "0") != "1":
         return False
     spec = config.speculative_config
     return spec is None or bool(getattr(config, "num_hash_lookahead_tokens", 0)) or not spec.use_eagle_block_drop()
