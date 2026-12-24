@@ -362,6 +362,104 @@ def pack_qsa_group_indices_npu(
     return out
 
 
+
+@triton.jit
+def _store_qsa_pair_rows_kernel(
+    cache1_ptr,
+    cache2_ptr,
+    slots_ptr,
+    rows1_ptr,
+    rows2_ptr,
+    stride_c1_block,
+    stride_c1_token,
+    stride_c1_dim,
+    stride_c2_block,
+    stride_c2_token,
+    stride_c2_dim,
+    stride_r1_row,
+    stride_r1_dim,
+    stride_r2_row,
+    stride_r2_dim,
+    num_rows,
+    num_blocks,
+    PAGE_SIZE: tl.constexpr,
+    WIDTH1: tl.constexpr,
+    BLOCK_D1: tl.constexpr,
+    WIDTH2: tl.constexpr,
+    BLOCK_D2: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    slot = tl.load(slots_ptr + row)
+    cache_capacity = num_blocks * PAGE_SIZE
+    valid = (row < num_rows) & (slot >= 0) & (slot < cache_capacity)
+    safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
+    block = safe_slot // PAGE_SIZE
+    token = safe_slot % PAGE_SIZE
+
+    d1 = tl.arange(0, BLOCK_D1)
+    v1 = tl.load(rows1_ptr + row * stride_r1_row + d1 * stride_r1_dim, mask=valid & (d1 < WIDTH1), other=0)
+    tl.store(cache1_ptr + block * stride_c1_block + token * stride_c1_token + d1 * stride_c1_dim, v1, mask=valid & (d1 < WIDTH1))
+
+    d2 = tl.arange(0, BLOCK_D2)
+    v2 = tl.load(rows2_ptr + row * stride_r2_row + d2 * stride_r2_dim, mask=valid & (d2 < WIDTH2), other=0)
+    tl.store(cache2_ptr + block * stride_c2_block + token * stride_c2_token + d2 * stride_c2_dim, v2, mask=valid & (d2 < WIDTH2))
+
+
+def qsa_store_cache_rows_pair(
+    cache1: torch.Tensor,
+    cache2: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    rows1: torch.Tensor,
+    rows2: torch.Tensor,
+) -> None:
+    """Fused store of two QSA caches sharing identical slot_mapping & page layout."""
+    if rows1.ndim == 3:
+        rows1 = rows1[:, 0]
+    if rows2.ndim == 3:
+        rows2 = rows2[:, 0]
+    slot_mapping = slot_mapping.reshape(-1)
+    num_updates = min(slot_mapping.shape[0], rows1.shape[0], rows2.shape[0])
+    if not num_updates:
+        return
+    if (
+        cache1.device.type != "npu"
+        or not HAS_TRITON
+        or cache1.shape[0] != cache2.shape[0]
+        or cache1.shape[1] != cache2.shape[1]
+    ):
+        qsa_store_cache_rows(cache1, slot_mapping, rows1)
+        qsa_store_cache_rows(cache2, slot_mapping, rows2)
+        return
+    slot_mapping = slot_mapping[:num_updates]
+    rows1 = rows1[:num_updates]
+    rows2 = rows2[:num_updates]
+    _store_qsa_pair_rows_kernel[(num_updates,)](
+        cache1,
+        cache2,
+        slot_mapping,
+        rows1,
+        rows2,
+        cache1.stride(0),
+        cache1.stride(1),
+        cache1.stride(3),
+        cache2.stride(0),
+        cache2.stride(1),
+        cache2.stride(3),
+        rows1.stride(0),
+        rows1.stride(1),
+        rows2.stride(0),
+        rows2.stride(1),
+        num_updates,
+        cache1.shape[0],
+        PAGE_SIZE=cache1.shape[1],
+        WIDTH1=cache1.shape[3],
+        BLOCK_D1=triton.next_power_of_2(cache1.shape[3]),
+        WIDTH2=cache2.shape[3],
+        BLOCK_D2=triton.next_power_of_2(cache2.shape[3]),
+        num_warps=4,
+    )
+
+
 def qsa_store_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -588,4 +686,5 @@ __all__ = [
     "pack_qsa_group_indices_npu",
     "qsa_compress_groups_with_ratio",
     "qsa_store_cache_rows",
+    "qsa_store_cache_rows_pair",
 ]

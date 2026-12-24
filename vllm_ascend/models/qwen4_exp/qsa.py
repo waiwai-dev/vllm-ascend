@@ -48,6 +48,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
+    qsa_store_cache_rows_pair,
 )
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
@@ -442,13 +443,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             )
         # Keep ring writes after the fused launch: other rows can still read
         # the previous ring contents while producing compressed groups.
-        _store_qsa_cache_rows(raw_key_cache, raw_metadata.slot_mapping, token_k[:num_tokens])
         if rope_position_cache is not None:
-            _store_qsa_cache_rows(
+            qsa_store_cache_rows_pair(
+                raw_key_cache,
                 rope_position_cache,
                 raw_metadata.slot_mapping,
+                token_k[:num_tokens],
                 position_rows,
             )
+        else:
+            _store_qsa_cache_rows(raw_key_cache, raw_metadata.slot_mapping, token_k[:num_tokens])
 
     def _select(
         self,
@@ -505,8 +509,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
     ) -> None:
         del layer
         key_cache, value_cache = kv_cache
-        _store_qsa_cache_rows(key_cache, slot_mapping, key)
-        _store_qsa_cache_rows(value_cache, slot_mapping, value)
+        qsa_store_cache_rows_pair(key_cache, value_cache, slot_mapping, key, value)
 
     def forward(  # type: ignore[misc]
         self,
