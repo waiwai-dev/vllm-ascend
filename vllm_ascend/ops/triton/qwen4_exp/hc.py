@@ -445,35 +445,39 @@ def _hc_combine_final_kernel(
     stride_block_row,
     stride_injection_row,
     stride_output_row,
+    num_rows,
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
-    stream = tl.program_id(1)
-    tile = tl.program_id(2)
-    inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = inner_offsets < GROUP_DIM
-    offsets = stream * GROUP_DIM + inner_offsets
-    residual = tl.load(
-        residual_ptr + row * stride_residual_row + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    block_output = tl.load(
-        block_output_ptr + row * stride_block_row + inner_offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    if HAS_INJECTION:
-        injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-        block_output *= injection
-    tl.store(
-        output_ptr + row * stride_output_row + offsets,
-        residual + block_output,
-        mask=mask,
-    )
+    # Persistent grid over (rows, tiles), fusing all HC_COUNT streams inside 1 program:
+    # loads block_output ONCE instead of HC_COUNT times (4x less block_output HBM reads, 4x smaller grid!)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_tiles = tl.cdiv(GROUP_DIM, BLOCK_SIZE)
+    total_work = num_rows * num_tiles
+    for work_id in range(pid, total_work, num_progs):
+        row = work_id // num_tiles
+        tile = work_id % num_tiles
+        inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = inner_offsets < GROUP_DIM
+        block_output = tl.load(
+            block_output_ptr + row * stride_block_row + inner_offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        res_row_ptr = residual_ptr + row * stride_residual_row
+        out_row_ptr = output_ptr + row * stride_output_row
+        for s in tl.static_range(HC_COUNT):
+            offsets = s * GROUP_DIM + inner_offsets
+            residual = tl.load(res_row_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            if HAS_INJECTION:
+                inj = tl.load(injection_ptr + row * stride_injection_row + s).to(tl.float32)
+                val = residual + block_output * inj
+            else:
+                val = residual + block_output
+            tl.store(out_row_ptr + offsets, val, mask=mask)
 
 
 def _hc_combine_final(
@@ -488,7 +492,11 @@ def _hc_combine_final(
     rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     output = residual.new_empty(residual.shape)
     if rows:
-        _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
+        # 1280 fits 2560 in 2 tiles with high vector utilization on Ascend 910C (48 AIV cores)
+        blk = 1280 if group_dim >= 1280 else _HC_COMBINE_FINAL_BLOCK_SIZE
+        num_tiles = triton.cdiv(group_dim, blk)
+        grid = min(rows * num_tiles, 96)
+        _hc_combine_final_kernel[(grid,)](
             residual,
             block_output,
             residual if injection is None else injection,
@@ -497,10 +505,11 @@ def _hc_combine_final(
             block_output.stride(0),
             0 if injection is None else injection.stride(0),
             output.stride(0),
+            rows,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
-            BLOCK_SIZE=_HC_COMBINE_FINAL_BLOCK_SIZE,
+            BLOCK_SIZE=blk,
         )
     return output
 
