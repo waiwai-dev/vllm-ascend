@@ -56,6 +56,40 @@ def fused_gdn_gating_kernel(
             tl.store(beta_output + off, blk_beta_output.to(beta_output.dtype.element_ty), mask=mask)
 
 
+
+@triton.jit
+def _fused_gdn_gating_fast(
+    g, beta_output, A_log, a, b, dt_bias,
+    NUM_HEADS, NUM_BATCHES, beta, threshold,
+    BLK_HEADS: tl.constexpr,
+    BLK_BATCHES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_tiles = tl.cdiv(NUM_BATCHES, BLK_BATCHES)
+    tiles_per_prog = (num_tiles + num_progs - 1) // num_progs
+    t_start = pid * tiles_per_prog
+    t_end = tl.minimum(t_start + tiles_per_prog, num_tiles)
+
+    head_off = tl.arange(0, BLK_HEADS)
+    head_mask = head_off < NUM_HEADS
+    neg_exp_A = -tl.exp(tl.load(A_log + head_off, mask=head_mask, other=0.0).to(tl.float32))
+    bias_f32 = tl.load(dt_bias + head_off, mask=head_mask, other=0.0).to(tl.float32)
+
+    for tile in tl.range(t_start, t_end):
+        batch_off = tile * BLK_BATCHES + tl.arange(0, BLK_BATCHES)
+        off = batch_off[:, None] * NUM_HEADS + head_off[None, :]
+        mask = head_mask[None, :] & (batch_off[:, None] < NUM_BATCHES)
+        blk_a = tl.load(a + off, mask=mask, other=0.0).to(tl.float32)
+        blk_b = tl.load(b + off, mask=mask, other=0.0).to(tl.float32)
+        x = blk_a + bias_f32[None, :]
+        bx = beta * x
+        softplus_x = tl.where(bx <= threshold, (1.0 / beta) * tl.log(1.0 + tl.exp(bx)), x)
+        blk_g = neg_exp_A[None, :] * softplus_x
+        tl.store(g + off, blk_g.to(g.dtype.element_ty), mask=mask)
+        tl.store(beta_output + off, tl.sigmoid(blk_b).to(beta_output.dtype.element_ty), mask=mask)
+
+
 def fused_gdn_gating_patch(
     A_log: torch.Tensor,
     a: torch.Tensor,
@@ -78,6 +112,16 @@ def fused_gdn_gating_patch(
 
     g = torch.empty(1, batch, num_heads, dtype=torch.float32, device=a.device)
     beta_output = torch.empty(1, batch, num_heads, dtype=b.dtype, device=b.device)
+    if num_heads <= 64 and a.is_contiguous() and b.is_contiguous():
+        blk_heads = triton.next_power_of_2(num_heads)
+        blk_batches = 64 if batch >= 512 else 16
+        grid = (min(triton.cdiv(batch, blk_batches), num_cores),)
+        _fused_gdn_gating_fast[grid](
+            g, beta_output, A_log, a, b, dt_bias,
+            num_heads, batch, beta, threshold,
+            BLK_HEADS=blk_heads, BLK_BATCHES=blk_batches,
+        )
+        return g, beta_output
 
     grid = (progs, seq_len)
     fused_gdn_gating_kernel[grid](

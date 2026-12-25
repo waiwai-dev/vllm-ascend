@@ -118,6 +118,50 @@ def _layer_norm_fwd_1pass_kernel_npu(
     tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 
 
+
+@triton.jit
+def _rms_norm_gated_fast_npu(
+    X, Y, W, Z,
+    stride_x_row, stride_y_row, stride_z_row,
+    M, N, eps,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_tiles = tl.cdiv(M, BLOCK_M)
+    tiles_per_prog = (num_tiles + num_progs - 1) // num_progs
+    t_start = pid * tiles_per_prog
+    t_end = tl.minimum(t_start + tiles_per_prog, num_tiles)
+
+    cols = tl.arange(0, BLOCK_N)
+    col_mask = cols < N
+    w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    for tile in tl.range(t_start, t_end):
+        rows = tile * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = rows < M
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        x = tl.load(X + rows[:, None] * stride_x_row + cols[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        z = tl.load(Z + rows[:, None] * stride_z_row + cols[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        if not NORM_BEFORE_GATE:
+            if ACTIVATION == 0:
+                x = x * (z * tl.sigmoid(z))
+            else:
+                x = x * tl.sigmoid(z)
+        var = tl.sum(x * x, axis=1) / N
+        rstd = tl.rsqrt(var + eps)
+        y = x * rstd[:, None] * w[None, :]
+        if NORM_BEFORE_GATE:
+            if ACTIVATION == 0:
+                y = y * (z * tl.sigmoid(z))
+            else:
+                y = y * tl.sigmoid(z)
+        tl.store(Y + rows[:, None] * stride_y_row + cols[None, :], y, mask=mask2d)
+
+
 def layer_norm_fwd_npu(
     x,
     weight,
@@ -151,6 +195,19 @@ def layer_norm_fwd_npu(
     else:
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
+    if is_rms_norm and bias is None and z is not None and ngroups == 1 and group_size <= 256:
+        BLOCK_N = triton.next_power_of_2(group_size)
+        BLOCK_M = 64
+        grid = (min(triton.cdiv(M, BLOCK_M), 48),)
+        _rms_norm_gated_fast_npu[grid](
+            x, out, weight, z,
+            x.stride(0), out.stride(0), z.stride(0),
+            M, group_size, eps,
+            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+            NORM_BEFORE_GATE=norm_before_gate,
+            ACTIVATION=_activation_id(activation),
+        )
+        return out, None, None
     mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
 
