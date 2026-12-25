@@ -602,14 +602,17 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     cached = (cu_q, grm)
                     cache[key] = cached
                 cu_q, group_row_map = cached
-                visible = torch.empty(num_tokens, dtype=torch.int32, device=query.device)
-                prepare_qsa_visible_lengths(
-                    logical_positions[:num_tokens],
-                    seq_lens,
-                    token_to_req[:num_tokens],
-                    visible,
-                    num_tokens,
-                )
+                visible = getattr(attn_metadata, "_decode_union_visible", None)
+                if visible is None or int(visible.shape[0]) != num_tokens:
+                    visible = torch.empty(num_tokens, dtype=torch.int32, device=query.device)
+                    prepare_qsa_visible_lengths(
+                        logical_positions[:num_tokens],
+                        seq_lens,
+                        token_to_req[:num_tokens],
+                        visible,
+                        num_tokens,
+                    )
+                    attn_metadata._decode_union_visible = visible
                 union_inputs = build_qsa_union_inputs_from_compact(
                     compact_indices, visible, group_row_map
                 )
@@ -749,6 +752,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
+        metadata._decode_union_visible = None
         if for_capture or full_pcp_graph:
             return metadata
         phases = common_attn_metadata.is_prefilling
