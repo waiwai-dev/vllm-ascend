@@ -567,6 +567,65 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         compact_indices = selected_indices[:, :packed_width]
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
+            num_reqs = int(seq_lens.shape[0])
+            max_q = int(getattr(attn_metadata, "max_query_len", 1))
+            if (
+                not getattr(attn_metadata, "pcp_full_graph", False)
+                and num_reqs >= 8
+                and 2 <= max_q <= 8
+                and num_tokens == num_reqs * max_q
+                and packed_width <= 515
+                and int(attn_metadata.block_table.shape[0]) == num_reqs
+                and int(attn_metadata.block_table.shape[1]) * GBSA_PAGE_SIZE <= (1 << 23)
+            ):
+                from .gbsa_union import (
+                    UNION_SIZE,
+                    _run_union_gbsa,
+                    build_qsa_union_inputs_from_compact,
+                )
+                from vllm_ascend.ops import gbsa as union_ops
+                from vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton import (
+                    prepare_qsa_visible_lengths,
+                )
+
+                cache = getattr(self, "_decode_union_meta_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._decode_union_meta_cache = cache
+                key = (query.device, num_reqs, max_q)
+                cached = cache.get(key)
+                if cached is None:
+                    cu_q = torch.arange(0, num_tokens + 1, max_q, dtype=torch.int64, device=query.device)
+                    grm = torch.full((num_reqs, UNION_SIZE), -1, dtype=torch.int32, device=query.device)
+                    rows_idx = torch.arange(num_tokens, dtype=torch.int32, device=query.device).view(num_reqs, max_q)
+                    grm[:, :max_q] = rows_idx
+                    cached = (cu_q, grm)
+                    cache[key] = cached
+                cu_q, group_row_map = cached
+                visible = torch.empty(num_tokens, dtype=torch.int32, device=query.device)
+                prepare_qsa_visible_lengths(
+                    logical_positions[:num_tokens],
+                    seq_lens,
+                    token_to_req[:num_tokens],
+                    visible,
+                    num_tokens,
+                )
+                union_inputs = build_qsa_union_inputs_from_compact(
+                    compact_indices, visible, group_row_map
+                )
+                logger.info_once("QSA MTP decode is using the CANN Union GBSA backend.")
+                return _run_union_gbsa(
+                    union_ops,
+                    query[:num_tokens],
+                    key_cache,
+                    value_cache,
+                    union_inputs,
+                    cu_q,
+                    seq_lens,
+                    attn_metadata.block_table,
+                    output[:num_tokens],
+                    max_query_length=max_q,
+                )
             logger.info_once("QSA attention is using the CANN GBSA backend.")
             result = qsa_gbsa_attention(
                 query[:num_tokens],
