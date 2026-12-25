@@ -249,12 +249,67 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
 
     def process_weights_after_loading(self) -> None:
+        import torch_npu
+        from vllm.logger import logger
         from .hc_fused import prepare_model_textgr_weights
 
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        self._draft_w8a8_lm_head_w = None
+        self._draft_w8a8_lm_head_scale = None
+        lm_head = getattr(self, "lm_head", None)
+        weight = getattr(lm_head, "weight", None)
+        if weight is not None and weight.ndim == 2 and weight.dtype == torch.bfloat16:
+            try:
+                w_fp32 = weight.detach().float()
+                scale = w_fp32.abs().amax(dim=1).clamp(min=1e-6) / 127.0
+                w_i8 = torch.round(w_fp32 / scale.unsqueeze(1)).clamp(-128, 127).to(torch.int8)
+                w_i8_kn = w_i8.t().contiguous()
+                w_i8_nz = torch_npu.npu_format_cast(w_i8_kn, 29)
+                self._draft_w8a8_lm_head_w = w_i8_nz
+                self._draft_w8a8_lm_head_scale = scale.to(torch.bfloat16).contiguous()
+                del w_fp32, w_i8, w_i8_kn
+                logger.info_once(
+                    "MTP Draft LM Head quantized to W8A8 FRACTAL_NZ (shape=%s).",
+                    tuple(self._draft_w8a8_lm_head_w.shape),
+                )
+            except Exception as exc:
+                logger.warning_once("Failed to quantize MTP Draft LM Head to W8A8: %s", exc)
+                self._draft_w8a8_lm_head_w = None
+                self._draft_w8a8_lm_head_scale = None
+
+    def compute_logits(
+        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+    ) -> torch.Tensor | None:
+        w_i8 = getattr(self, "_draft_w8a8_lm_head_w", None)
+        w_scale = getattr(self, "_draft_w8a8_lm_head_scale", None)
+        if w_i8 is not None and w_scale is not None and hidden_states.dtype == torch.bfloat16:
+            import torch_npu
+
+            x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+            xq, xs = torch_npu.npu_dynamic_quant(x2d)
+            logits = torch_npu.npu_quant_matmul(
+                xq,
+                w_i8,
+                scale=w_scale,
+                pertoken_scale=xs,
+                output_dtype=torch.bfloat16,
+            )
+            if hidden_states.ndim > 2:
+                logits = logits.reshape(*hidden_states.shape[:-1], -1)
+            lp = self.logits_processor
+            if getattr(self.lm_head, "tp_size", 1) > 1:
+                logits = lp._gather_logits(logits)
+            if logits is not None:
+                logits = logits[..., : lp.org_vocab_size]
+                if lp.soft_cap is not None:
+                    logits = torch.tanh(logits / lp.soft_cap) * lp.soft_cap
+                if lp.scale != 1.0:
+                    logits = logits * lp.scale
+            return logits
+        return super().compute_logits(hidden_states, spec_step_idx=spec_step_idx)
 
     def embed_input_ids(
         self,

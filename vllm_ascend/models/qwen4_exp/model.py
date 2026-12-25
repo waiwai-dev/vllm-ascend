@@ -137,6 +137,17 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _lm = getattr(self, "lm_head", None)
+        _emb = getattr(getattr(self, "model", None), "embed_tokens", None)
+        if (
+            _lm is not None
+            and getattr(_lm, "weight", None) is not None
+            and _lm.weight.ndim == 2
+            and _lm.weight.dtype == torch.bfloat16
+            and (_emb is None or getattr(_emb, "weight", None) is None or _lm.weight.data_ptr() != _emb.weight.data_ptr())
+        ):
+            import torch_npu
+            _lm.weight.data = torch_npu.npu_format_cast(_lm.weight.data.contiguous(), 29)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
@@ -209,6 +220,17 @@ class AscendQwen4ExpForCausalLM(upstream_model.Qwen4ExpForCausalLM):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _lm = getattr(self, "lm_head", None)
+        _emb = getattr(getattr(self, "model", None), "embed_tokens", None)
+        if (
+            _lm is not None
+            and getattr(_lm, "weight", None) is not None
+            and _lm.weight.ndim == 2
+            and _lm.weight.dtype == torch.bfloat16
+            and (_emb is None or getattr(_emb, "weight", None) is None or _lm.weight.data_ptr() != _emb.weight.data_ptr())
+        ):
+            import torch_npu
+            _lm.weight.data = torch_npu.npu_format_cast(_lm.weight.data.contiguous(), 29)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -253,6 +275,17 @@ class AscendQwen4ExpForConditionalGeneration(_AscendVLPreprocessMixin, upstream_
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _lm = getattr(self, "lm_head", None)
+        _emb = getattr(getattr(self, "model", None), "embed_tokens", None)
+        if (
+            _lm is not None
+            and getattr(_lm, "weight", None) is not None
+            and _lm.weight.ndim == 2
+            and _lm.weight.dtype == torch.bfloat16
+            and (_emb is None or getattr(_emb, "weight", None) is None or _lm.weight.data_ptr() != _emb.weight.data_ptr())
+        ):
+            import torch_npu
+            _lm.weight.data = torch_npu.npu_format_cast(_lm.weight.data.contiguous(), 29)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
