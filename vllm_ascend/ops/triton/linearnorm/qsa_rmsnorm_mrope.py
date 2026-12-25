@@ -117,6 +117,97 @@ def _qsa_rmsnorm_mrope_kernel(
     tl.store(output_row + offsets, output, mask=mask)
 
 
+
+@triton.jit
+def _qsa_rmsnorm_mrope_persistent(
+    input_ptr,
+    weight_ptr,
+    cos_sin_ptr,
+    positions_ptr,
+    output_ptr,
+    input_stride_token,
+    input_stride_head,
+    weight_stride,
+    cos_sin_stride_axis,
+    cos_sin_stride_token,
+    position_stride_axis,
+    position_stride_token,
+    output_stride_token,
+    output_stride_head,
+    num_tokens,
+    cache_rows,
+    NUM_HEADS: tl.constexpr,
+    BLOCK_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
+    GATHER_CACHE: tl.constexpr,
+    MROPE_SECTION_H: tl.constexpr,
+    MROPE_SECTION_W: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    head_id = tl.arange(0, BLOCK_HEADS)[:, None]
+    offsets = tl.arange(0, BLOCK_DIM)[None, :]
+    mask = (head_id < NUM_HEADS) & (offsets < HEAD_DIM)
+    safe_head = tl.minimum(head_id, NUM_HEADS - 1)
+    weight = tl.load(weight_ptr + offsets * weight_stride, mask=offsets < HEAD_DIM, other=0.0).to(tl.float32) + 1.0
+
+    HALF_ROPE_DIM: tl.constexpr = ROPE_DIM // 2
+    rotary_offsets = tl.arange(0, HALF_ROPE_DIM)
+    if HAS_MROPE:
+        h_mask = (rotary_offsets % 3 == 1) & (rotary_offsets < MROPE_SECTION_H * 3)
+        w_mask = (rotary_offsets % 3 == 2) & (rotary_offsets < MROPE_SECTION_W * 3)
+        axis = tl.where(h_mask, 1, tl.where(w_mask, 2, 0))
+
+    for token_id in tl.range(pid, num_tokens, num_progs):
+        input_row = input_ptr + token_id * input_stride_token + safe_head * input_stride_head
+        values = tl.load(input_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        variance = tl.sum(values * values, axis=1) / HEAD_DIM
+        reciprocal_std = tl.rsqrt(variance + EPS)
+        normalized = (values * reciprocal_std[:, None] * weight).to(tl.bfloat16)
+
+        if GATHER_CACHE:
+            if HAS_MROPE:
+                position = tl.load(positions_ptr + axis * position_stride_axis + token_id * position_stride_token)
+            else:
+                position = tl.load(positions_ptr + token_id * position_stride_token)
+            position = tl.minimum(tl.maximum(position, 0), cache_rows - 1)
+            cache_row = cos_sin_ptr + position.to(tl.int64) * cos_sin_stride_token
+            cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
+            sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+        elif HAS_MROPE:
+            cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
+            cos_t = tl.load(cache_row + rotary_offsets).to(tl.float32)
+            cos_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets).to(tl.float32)
+            cos_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets).to(tl.float32)
+            sin_t = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+            sin_h = tl.load(cache_row + cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+            sin_w = tl.load(cache_row + 2 * cos_sin_stride_axis + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+            cos = tl.where(h_mask, cos_h, tl.where(w_mask, cos_w, cos_t))
+            sin = tl.where(h_mask, sin_h, tl.where(w_mask, sin_w, sin_t))
+        else:
+            cache_row = cos_sin_ptr + token_id * cos_sin_stride_token
+            cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
+            sin = tl.load(cache_row + rotary_offsets + HALF_ROPE_DIM).to(tl.float32)
+
+        first = extract_slice(normalized, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+        second = extract_slice(normalized, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+        first_cos = (first * cos).to(tl.bfloat16)
+        second_sin = (second * sin).to(tl.bfloat16)
+        second_cos = (second * cos).to(tl.bfloat16)
+        first_sin = (first * sin).to(tl.bfloat16)
+        rotated_first = (first_cos - second_sin).to(tl.bfloat16)
+        rotated_second = (second_cos + first_sin).to(tl.bfloat16)
+
+        output_row = output_ptr + token_id * output_stride_token + safe_head * output_stride_head
+        output = insert_slice(normalized, rotated_first, offsets=(0, 0), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+        output = insert_slice(output, rotated_second, offsets=(0, HALF_ROPE_DIM), sizes=(BLOCK_HEADS, HALF_ROPE_DIM), strides=(1, 1))
+        tl.store(output_row + offsets, output, mask=mask)
+
+
 def triton_qsa_rmsnorm_mrope(
     tensor: torch.Tensor,
     weight: torch.Tensor,
@@ -153,6 +244,36 @@ def triton_qsa_rmsnorm_mrope(
     output = torch.empty_like(tensor)
     num_tokens, num_heads, head_dim = tensor.shape
     if not num_tokens:
+        return output
+    if num_heads <= 16 and head_dim <= 256:
+        _qsa_rmsnorm_mrope_persistent[(min(num_tokens, 48),)](
+            tensor,
+            weight,
+            cos_sin,
+            positions,
+            output,
+            tensor.stride(0),
+            tensor.stride(1),
+            weight.stride(0),
+            cos_sin_stride_axis,
+            cos_sin.stride(-2),
+            positions.stride(0) if positions is not None and positions.ndim == 2 else 0,
+            positions.stride(-1) if positions is not None else 0,
+            output.stride(0),
+            output.stride(1),
+            num_tokens,
+            cos_sin.shape[0],
+            NUM_HEADS=num_heads,
+            BLOCK_HEADS=triton.next_power_of_2(num_heads),
+            HEAD_DIM=head_dim,
+            BLOCK_DIM=triton.next_power_of_2(head_dim),
+            ROPE_DIM=rope_dim,
+            EPS=eps,
+            HAS_MROPE=has_mrope,
+            GATHER_CACHE=positions is not None,
+            MROPE_SECTION_H=mrope_section[1] if has_mrope else 0,
+            MROPE_SECTION_W=mrope_section[2] if has_mrope else 0,
+        )
         return output
     # Amortize the position/cache reads while keeping each program's UB small.
     block_heads = min(4, triton.next_power_of_2(num_heads))
