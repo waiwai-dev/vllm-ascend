@@ -545,12 +545,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_tokens = hidden_states.size(0)
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
-            ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
-            b, a = self._split_ba_for_tp(ba)
-            b = b.contiguous()
-            a = a.contiguous()
+            from vllm_ascend.ops.tilelang.gdn_in_proj_ba import run_tilelang_gdn_in_proj_ba
+
+            tl_ba = run_tilelang_gdn_in_proj_ba(self, hidden_states)
+            if tl_ba is not None:
+                b, a = tl_ba
+            else:
+                ba, _ = self.in_proj_ba(hidden_states)
+                b, a = self._split_ba_for_tp(ba)
+                b = b.contiguous()
+                a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout:
                 mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -559,11 +565,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 z_size = self.value_dim // self.tp_size
                 mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
                 z = z.reshape(z.size(0), -1, self.head_v_dim)
-                ba, _ = self.in_proj_ba(hidden_states)
-                b, a = self._split_ba_for_tp(ba)
+                from vllm_ascend.ops.tilelang.gdn_in_proj_ba import run_tilelang_gdn_in_proj_ba
 
-                b = b.contiguous()
-                a = a.contiguous()
+                tl_ba = run_tilelang_gdn_in_proj_ba(self, hidden_states)
+                if tl_ba is not None:
+                    b, a = tl_ba
+                else:
+                    ba, _ = self.in_proj_ba(hidden_states)
+                    b, a = self._split_ba_for_tp(ba)
+
+                    b = b.contiguous()
+                    a = a.contiguous()
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
