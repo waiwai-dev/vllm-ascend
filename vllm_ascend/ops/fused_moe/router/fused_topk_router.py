@@ -321,6 +321,20 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 expert_replica_routing_table=self._get_gating_map_table(),
             )
             return topk_weights, topk_ids
+        from vllm_ascend.ops.tilelang.moe_topk_softmax import run_tilelang_moe_topk_softmax
+
+        tl_routing = run_tilelang_moe_topk_softmax(
+            router_logits,
+            self.top_k,
+            topk_group,
+            num_expert_group,
+            renorm,
+            norm_type,
+            self.routed_scaling_factor,
+            self.e_score_correction_bias,
+        )
+        if tl_routing is not None:
+            return tl_routing
         topk_weights, topk_ids, _ = torch_npu.npu_moe_gating_top_k(
             router_logits,
             k=self.top_k,
